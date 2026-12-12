@@ -27,3 +27,6 @@ data.json
 # Other
 /src/CodeMirror
 /src/Pro
+
+# 镜像目录（由 .github/scripts/prepare-mirror.mjs 生成，用于同步到独立仓库）
+/.mirror

@@ -177,10 +177,62 @@ jobs:                         # 工作流
     #     NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
     #   continue-on-error: true  # 关键配置：允许步骤失败但不中断工作流
 
+  # ── 镜像同步（给社区审查 / 发布用的独立仓库）────────────────────────────────
+  # 社区自动审查会扫描仓库里的**所有**代码。本仓库是 monorepo，
+  # src/App、src/MarkdownIt、src/Remark、src/Vuepress 等子项目并不参与
+  # Obsidian 插件构建，却会被一起扫进审查报告，于是出现大量与本插件无关的警告。
+  # 所以这里裁出「只含插件构成部分」的树，推到独立仓库，插件社区指向独立仓库。
+  #
+  # 裁剪规则见 .github/scripts/prepare-mirror.mjs：
+  #   - 白名单式（新增子项目默认不会被同步，也就不会被审查）
+  #   - main 版保留 src/ABConverter；min 版改由 prebuild 从 npm 取 core
+  #   - 本地手动跑：node .github/scripts/prepare-mirror.mjs --variant min --out .mirror/min
+  #
+  # 注：tag push 时也会同步（此时推的是该 tag 的树），
+  #     所以给旧版本打 tag 会让镜像仓库的 main 暂时回到旧版本，下次推 main 会追平。
+  sync-mirror:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: main
+            repo: any-block/obsidian-any-block
+          - variant: min
+            repo: any-block/obsidian-any-block-min
+    steps:
+    - name: checkout repo
+      uses: actions/checkout@v4
+    - name: env use node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+    - name: 生成镜像目录
+      run: node .github/scripts/prepare-mirror.mjs --variant ${{ matrix.variant }} --out .mirror/${{ matrix.variant }}
+    - name: 检查 core 的 npm 版本（仅提示，不影响同步）
+      continue-on-error: true
+      run: |
+        plugin=$(node -p "require('./src/Obsidian/package.json').version")
+        core=$(npm view @anyblock/any-block-core version)
+        echo "plugin=$plugin / npm core=$core"
+        if [ "$plugin" != "$core" ]; then
+          echo "::warning::@anyblock/any-block-core 最新是 $core，插件是 $plugin；min 镜像的 prebuild 拉的是 latest，版本会对不上（不影响发布，发布产物来自主仓库的构建）"
+        fi
+    - name: push to ${{ matrix.repo }}
+      uses: JamesIves/github-pages-deploy-action@v4
+      with:
+        repository-name: ${{ matrix.repo }}
+        branch: main                    # 目标仓库的分支
+        folder: .mirror/${{ matrix.variant }}
+        token: ${{ secrets.AnyBlockPro_Repo }} # 跨仓库推送必须使用 PAT
+        commit-message: "chore: sync from monorepo (${{ matrix.variant }})"
+
   create-release:
     name: Create Release
     if: github.event_name == 'push' # 跳过PR
-    needs: [build-obsidian, build-obsidian-min, build-obsidian-pro] # 需要等待相关 build job 都成功
+    # 需要等待 build 产物 + 镜像同步都完成（否则目标仓库可能还没有对应版本的 manifest）
+    needs: [build-obsidian, build-obsidian-min, build-obsidian-pro, sync-mirror]
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
@@ -213,6 +265,27 @@ jobs:                         # 工作流
           prerelease: ${{ endsWith(github.ref_name, 'beta') }} # 是否预发布
           makeLatest: ${{ !endsWith(github.ref_name, 'beta') }} # 是否最后一个版本
           allowUpdates: true # 如果 tag 已存在，允许更新
+
+      - name: Create Release - any-block
+        if: github.ref_type == 'tag'
+        uses: ncipollo/release-action@v1
+        with:
+          token: ${{ secrets.AnyBlockPro_Repo }}
+          # 以下三个表示在其他仓库进行 release（插件社区指向的是镜像仓库）
+          owner: any-block
+          repo: obsidian-any-block
+          tag: ${{ github.ref_name }} # 使用相同的 tag 名
+          name: 'Release ${{ github.ref_name }}' # Release 标题使用 tag 名
+          body: |
+            (en) For the update log, please visit https://github.com/any-block/any-block/blob/main/docs/docs/en/CHANGELOG.md
+
+            (zh) 更新日志详见: https://github.com/any-block/any-block/blob/main/docs/docs/zh/CHANGELOG.md
+          artifacts: |
+            ./dist/obsidian-any-block/*
+          generateReleaseNotes: false # 非本仓库则可能没有相同的 commit 历史，建议关闭
+          prerelease: ${{ endsWith(github.ref_name, 'beta') }} # 是否预发布
+          makeLatest: ${{ !endsWith(github.ref_name, 'beta') }} # 是否最后一个版本
+          allowUpdates: true
 
       - name: Create Release - min
         if: github.ref_type == 'tag'

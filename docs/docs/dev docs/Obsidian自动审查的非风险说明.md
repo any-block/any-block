@@ -27,9 +27,10 @@ https://community.obsidian.md/account/plugins/any-block 中，
 
 其他不参与 Obsidian 插件编译构成的文件夹是不看的，而且也难以使用相同的标准去看 (原因后面会说)
 
-### 部分解决方法
+### 部分解决方法（已废弃）
 
-当然，这里有一些技巧能避免该问题。例如在 github 工作流中添加一个作业：
+早期做法是在工作流里把不参与构建的子项目删掉，推到一个 `only-obsidian` 分支，
+然后在仪表盘里主动 review 这个分支：
 
 ```yml
     # 避免自动审查时，审查 Obsidian 插件用不上的部分
@@ -53,71 +54,81 @@ https://community.obsidian.md/account/plugins/any-block 中，
             commit-message: "chore: sync obsidian branch"
 ```
 
-可以在工作中将其他不参与 Obsidian 代码构成的模块删除掉并备份到分支中。
+但注意这个方法只能 review **分支**，发布时不能用 —— Obsidian 要求 Release 时审查的代码要在主分支。
+所以还得再做一个独立仓库来发布，等于同样的活做两遍。（该分支方案现已弃用。）
 
-然后你可以在 Obsidian 仪表盘处主动 review 你的新分支。
+### 现在的做法：镜像仓库（已落地）
 
-不过还是偏麻烦了，不是所有开发者都会采用这种 “偷鸡” 的方式
+一次裁出「只含插件构成部分」的树，推到独立仓库，插件社区指向独立仓库即可。
+两个作业都合并进了同一个工作流，避免跨工作流没法保证先后顺序。
 
-### 部分解决方法2
+裁剪规则：`<https://github.com/any-block/any-block/blob/main/.github/scripts/prepare-mirror.mjs>`
+调用方：`<https://github.com/any-block/any-block/blob/main/.github/workflows/build.yml>` 的 `sync-mirror` 作业
 
-注意上面的方法只能 review 分支，发布时不能用。Obsidian 要求 Release 时审查代码要是你的主分支。
+几个要点：
 
-当然你也可以将 only-obsidian 分之切换为主分支 (但一般不会这样做)。
+- **白名单，而不是黑名单**：文件列表来自 `git ls-files` + 显式白名单，
+  而不是「先复制整棵树再 `rm -rf` 点名删除」。
+  这样新增子项目**默认不会**进镜像，也就不会被误审（老写法会漏）。
+- **只拷 git 跟踪的文件**：`node_modules`、`main.js`、`*.map` 等本地产物天然被排除。
+- **不带 `docs/`**：与本插件无关，而且 dev docs 里有「怎么绕开审查」的记录，不适合放进被审查的仓库。
+- **不带 `.github/`**：镜像仓库不需要跑工作流（跑了反而会失败）。
+- **两套镜像一次覆盖**（matrix）：
 
-所以你得创建一个单独用于发布 Obsidian 版本，以及应对审查的映射分支，以及发布：
+  | 镜像仓库 | 说明 |
+  | --- | --- |
+  | `any-block/obsidian-any-block` | 完整版，保留 `src/ABConverter` |
+  | `any-block/obsidian-any-block-min` | min 版，`src/ABConverter` 改由 `prebuild` 从 npm 取 |
 
-和前面的差不多，改改就行。注意你得先创建一下 TOKEN
+  独立仓库里的构建配置（`src/Obsidian/package.json`、`tsconfig.json`）是**由脚本从主仓库的配置生成**的，
+  不再手工维护第二份（以前那份的 `version` 就漂移过）。
 
-```yml
-  sync-repo:
-    runs-on: ubuntu-latest
-    steps:
-    - name: Checkout repository
-      uses: actions/checkout@v4
-      
-    - name: Remove unused directories
-      run: |
-        # 删除不需要同步到新仓库的目录
-        rm -rf src/App src/Tauri
+- **顺序保证**：`create-release` 用 `needs` 依赖 `sync-mirror`，
+  保证「先同步镜像 → 再在镜像仓库上打 Release」。
+  否则目标仓库里可能还没有这个版本的 `manifest.json`，Release 就会挂在一个旧 commit 上。
 
-    - name: Push to external repository
-      uses: JamesIves/github-pages-deploy-action@v4
-      with:
-        repository-name: any-block/obsidian-any-block # 替换为你的目标仓库 (需提前在 GitHub 创建好)
-        branch: main                          # 目标仓库的分支
-        folder: .
-        token: ${{ secrets.AnyBlockPro_Repo }} # 跨仓库推送必须使用 PAT 
-        commit-message: "chore: sync from monorepo"
-```
-
-同时 Release 到新仓库的作业这里也给一下:
+跨仓库发布 Release 的写法（同一工作流内）：
 
 ```yml
-  # 在 only-obsidian repo 上也发布一份
-  - name: Create Release (on only-obsidian repo)
-    if: startsWith(github.ref, 'refs/tags/') # 有tag
+  - name: Create Release - any-block
+    if: github.ref_type == 'tag'
     uses: ncipollo/release-action@v1
     with:
-      owner: any-menu # 目标仓库的 owner
-      repo: obsidian-any-menu # 目标仓库名
-      commit: main
-      token: ${{ secrets.ANYMENU }} # PAT GitHub Token。可选一，填写设置的PAT
-      # token: ${{ secrets.GITHUB_TOKEN }} # 内置 Github Token。可选二
-      # 'tag' 默认就是 github.ref_name (即你推送的 tag)，但这里是另一个仓库，所以也要写
-      tag: ${{ github.ref_name }}
-
-      name: 'Release ${{ github.ref_name }}' # Release 标题使用 tag 名
-      body: |
-        CHANGELOG: https://any-menu.github.io/any-menu/CHANGELOG.html
+      token: ${{ secrets.AnyBlockPro_Repo }}
+      # 以下三个表示在其他仓库进行 release
+      owner: any-block
+      repo: obsidian-any-block
+      tag: ${{ github.ref_name }} # 'tag' 默认是 github.ref_name，但跨仓库时要显式写
+      name: 'Release ${{ github.ref_name }}'
       artifacts: |
-        ./dist/obsidian-any-menu/*
-      generateReleaseNotes: true # 自动根据 commits 生成 release notes
-      prerelease: ${{ endsWith(github.ref_name, 'beta') }} # 是否预发布
-      makeLatest: ${{ !endsWith(github.ref_name, 'beta') }} # 是否最后一个版本
+        ./dist/obsidian-any-block/*
+      generateReleaseNotes: false # 非本仓库则可能没有相同的 commit 历史，建议关闭
+      prerelease: ${{ endsWith(github.ref_name, 'beta') }}
+      makeLatest: ${{ !endsWith(github.ref_name, 'beta') }}
+      allowUpdates: true
 ```
 
-总体来说还是比较麻烦的
+### 改插件指向的仓库
+
+community.obsidian.md 的账号页里**没有**改仓库地址的入口，
+需要在 Discord 里联系 Obsidian 官方人员修改（改过一次，可行）。
+改之前要确认：`manifest.json` 的 `id` 不变、版本号继续递增、Release 里的
+`main.js` / `manifest.json` / `styles.css` 三个文件都在。
+
+### 实测：镜像到底能降多少
+
+同一个插件在两套仓库下的审核状态（community.obsidian.md 页面右上角的 Scorecard）：
+
+| 插件 | 审查仓库 | Review |
+| --- | --- | --- |
+| `any-block` | 主仓库（含 App/MarkdownIt/Remark/Vuepress/ABConverter） | **Risks** |
+| `any-block-min` | 镜像仓库（只有 Obsidian 壳，core 从 npm 取） | **Caution** |
+
+所以：镜像能明显降低风险分，但它收窄的是**审查范围**，改不了留下的代码本身。
+`any-block` 的镜像里仍然有 `src/Obsidian` 和 `src/ABConverter`，
+这两块里的 `.innerHTML =`、`.style.`、`document.` 等写法才是主要来源 —— 而这些写法本身是合法的
+（见下文对「Core 模块」「通用模块」的说明）。
+要再降一档，只能把 core 也移出仓库（改成 npm 依赖，与 min 版同法），而不是继续改业务代码。
 
 ## 排除 Core 模块的检查
 
