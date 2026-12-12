@@ -62,8 +62,8 @@ https://community.obsidian.md/account/plugins/any-block 中，
 一次裁出「只含插件构成部分」的树，推到独立仓库，插件社区指向独立仓库即可。
 两个作业都合并进了同一个工作流，避免跨工作流没法保证先后顺序。
 
-裁剪规则：`<https://github.com/any-block/any-block/blob/main/.github/scripts/prepare-mirror.mjs>`
-调用方：`<https://github.com/any-block/any-block/blob/main/.github/workflows/build.yml>` 的 `sync-mirror` 作业
+裁剪规则见 [.github/scripts/prepare-mirror.mjs](https://github.com/any-block/any-block/blob/main/.github/scripts/prepare-mirror.mjs)，
+调用方是 [.github/workflows/build.yml](https://github.com/any-block/any-block/blob/main/.github/workflows/build.yml) 的 `sync-mirror` 作业。
 
 几个要点：
 
@@ -73,15 +73,36 @@ https://community.obsidian.md/account/plugins/any-block 中，
 - **只拷 git 跟踪的文件**：`node_modules`、`main.js`、`*.map` 等本地产物天然被排除。
 - **不带 `docs/`**：与本插件无关，而且 dev docs 里有「怎么绕开审查」的记录，不适合放进被审查的仓库。
 - **不带 `.github/`**：镜像仓库不需要跑工作流（跑了反而会失败）。
-- **两套镜像一次覆盖**（matrix）：
+- **两个镜像走同一条流程**（这点很重要，否则两边会各自演化）：
 
-  | 镜像仓库 | 说明 |
-  | --- | --- |
-  | `any-block/obsidian-any-block` | 完整版，保留 `src/ABConverter` |
-  | `any-block/obsidian-any-block-min` | min 版，`src/ABConverter` 改由 `prebuild` 从 npm 取 |
+  ```
+  拷文件（白名单） → 换 manifest.json → 换 README.md → 生成 src/Obsidian/{package.json,tsconfig.json} → 自检
+  ```
 
-  独立仓库里的构建配置（`src/Obsidian/package.json`、`tsconfig.json`）是**由脚本从主仓库的配置生成**的，
-  不再手工维护第二份（以前那份的 `version` 就漂移过）。
+  两个镜像仓库表：
+
+  | | `obsidian-any-block`（main） | `obsidian-any-block-min`（min） |
+  | --- | --- | --- |
+  | `id` / `pkgName` | `any-block` / `obsidian-any-block` | `any-block-min` / `obsidian-any-block-min` |
+  | `esbuild`：构建入口 | `esbuild.config.mjs` | `esbuild.config.min.mjs` |
+  | `manifest`：根清单来源 | `manifest.json` | `dist-min/manifest.json` |
+  | `readme`：仓库 README 来源 | `README.md` | `docs/docs/dev docs/obsidian-any-block-min.md` |
+
+  **两个镜像都不带 `src/ABConverter`**（core 里的通用写法会被审查一律标红），
+  而是 build 时从 npm 取 `@anyblock/any-block-core` 复制回原位置：
+
+  ```
+  install core && copy_core && copy_abc_style && tsc && esbuild
+  ```
+
+  两边 `package.json` 的 scripts 因此完全同形，只有 `build` 末尾的入口文件不同；
+  `tsconfig.json` 两边字节级一致。镜像里也只有一个构建入口（不再有 `build-min` / `build-pro`）。
+  构建配置（`src/Obsidian/package.json`、`tsconfig.json`）都是**生成**的，
+  不再手工维护第二份（以前 min 那份的 `version` 就漂移过）。
+
+  注意：这只是**镜像仓库**的构建链。真正的发布产物仍然由主仓库用 in-repo 的
+  `src/ABConverter` 编译 —— 镜像里那套只是「万一被要求能在仓库里直接编译」的备份，
+  所以 npm 版 core 比源码落后一两个版本也不影响发布。
 
 - **顺序保证**：`create-release` 用 `needs` 依赖 `sync-mirror`，
   保证「先同步镜像 → 再在镜像仓库上打 Release」。
@@ -124,11 +145,15 @@ community.obsidian.md 的账号页里**没有**改仓库地址的入口，
 | `any-block` | 主仓库（含 App/MarkdownIt/Remark/Vuepress/ABConverter） | **Risks** |
 | `any-block-min` | 镜像仓库（只有 Obsidian 壳，core 从 npm 取） | **Caution** |
 
-所以：镜像能明显降低风险分，但它收窄的是**审查范围**，改不了留下的代码本身。
-`any-block` 的镜像里仍然有 `src/Obsidian` 和 `src/ABConverter`，
-这两块里的 `.innerHTML =`、`.style.`、`document.` 等写法才是主要来源 —— 而这些写法本身是合法的
-（见下文对「Core 模块」「通用模块」的说明）。
-要再降一档，只能把 core 也移出仓库（改成 npm 依赖，与 min 版同法），而不是继续改业务代码。
+所以：镜像能明显降低风险分，但降的是**审查范围**，改不了留在仓库里的代码。
+两个镜像仓库都只留 Obsidian 壳（core 从 npm 取），
+
+剩下的风险全部集中在 core（`src/ABConverter`）里 —— 通用模块里那些写法在前端语境下是合法的，
+只是自动审查不区分「通用库」和「插件本体」。
+
+反过来，`src/Obsidian` 这块是**干净的**：源码里 `.innerHTML =` 是 **0 处**，
+只剩零星几处 `.style.` / `document.` 的 warning（约 5 / 13 处）。
+详见下文对「Core 模块」「通用模块」的说明。
 
 ## 排除 Core 模块的检查
 

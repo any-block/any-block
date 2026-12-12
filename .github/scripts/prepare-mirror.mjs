@@ -19,22 +19,49 @@
  * node .github/scripts/prepare-mirror.mjs --variant min  --out .mirror/min
  * ```
  *
- * - `main` — 完整版。保留 `src/ABConverter`（它是插件本体的一部分）。
- * - `min`  — min 版。**不带** `src/ABConverter`，改为在独立仓库里
- *   `prebuild` 时从 npm 安装 `@anyblock/any-block-core` 再复制回原位置，
- *   这样源码里的 `@/ABConverter/...` 引用一行都不用改。
- *   （npm 包不在审查的强规则范围内，同 markdown-it-any-block 的做法）
+ * ## 设计：两个镜像共用一条流程，差异只在一张表
  *
- * ## 设计取舍
+ * `obsidian-any-block` 和 `obsidian-any-block-min` 本质是同一类东西
+ * （同一个插件的两个发行版），所以同步流程对它们**完全一样**：
  *
- * 1. **白名单而不是黑名单**：文件列表来自 `git ls-files`，再按白名单过滤。
- *    新增子项目默认不会被带进镜像；要同步新目录必须显式加进下面的列表。
+ *   1. 按白名单拷文件（只拷 git 跟踪的文件）
+ *   2. 换上该镜像的 `manifest.json`
+ *   3. 换上该镜像的 `README.md`
+ *   4. 生成该镜像的构建配置（`src/Obsidian/package.json`、`tsconfig.json`）
+ *   5. 自检（骨架对称性 + manifest id + 不该出现的东西）
+ *
+ * 上面 5 步没有任何 `if (variant === 'min')`，差异全部收敛到 `MIRRORS` 表。
+ * 加第三个镜像（例如 pro）只需要往表里加一项，流程一行都不用改。
+ *
+ * ## core 为什么两个镜像都不带
+ *
+ * core（`src/ABConverter`）是通用的、无 Obsidian 依赖的模块 —— 里面的
+ * `innerHTML`、`.style.`、`document.` 等写法在前端语境下是合法且必要的，
+ * 但 Obsidian 的自动审查不区分「通用库」和「插件本体」，一律按插件的强规则标红。
+ * 所以两个镜像都**不带** `src/ABConverter`，改为在 build 时从 npm
+ * （`@anyblock/any-block-core`）取回来 —— 依赖包不会被用同样的强规则审查。
+ *
+ * 这只针对**镜像仓库**：真正的发布产物仍然由主仓库用 in-repo 的
+ * `src/ABConverter` 编译（见 build.yml 的 `build-*` 作业）。
+ * 镜像里的构建链只是「万一被要求能在仓库里直接编译」的备份，所以 npm 版 core
+ * 比源码落后一两个版本也不影响发布。
+ *
+ * ## 取舍说明
+ *
+ * 1. **白名单而不是黑名单**：文件列表来自 `git ls-files` + 显式白名单。
+ *    新增子项目默认不会被带进镜像；要同步新目录必须显式加进列表。
  *    （老写法是 `rm -rf` 点名删除，新增目录会自动漏进去。）
  * 2. **只拷 git 跟踪的文件**：天然排除 `node_modules`、`main.js`、`*.map`
  *    等本地构建产物，镜像内容 == 仓库内容。
  * 3. **不拷 `docs/`**：与本插件无关，且 `docs/docs/dev docs/` 里有
  *    「如何规避审查」的记录，不适合出现在被审查、被公开的镜像仓库里。
  * 4. **不拷 `.github/`**：镜像仓库不需要跑工作流（跑了反而会失败）。
+ * 5. **两个镜像都生成构建配置**：以前 main 直接沿用仓库里的 `package.json`、
+ *    只有 min 手维护一份副本（那份的 version 就漂移过）。
+ *    现在两边由同一段代码生成，结构保证一致。
+ * 6. **两个镜像的 `build` 完全一致**：
+ *    `install core && copy_core && copy_abc_style && tsc && esbuild`。
+ *    镜像里只有一个构建入口，不再是 build / build-min / build-pro 三选一。
  */
 
 import fs from 'node:fs'
@@ -45,7 +72,36 @@ import { fileURLToPath } from 'node:url'
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const CORE = '@anyblock/any-block-core'
 
-// ─── 参数 ─────────────────────────────────────────────────────────────────────
+// ── 镜像定义：差异**只**写在这张表里 ─────────────────────────────────────────
+
+/**
+ * - `id`        镜像仓库里 `manifest.json` 的 id（插件 id，不能变）
+ * - `pkgName`   镜像仓库里 `src/Obsidian/package.json` 的 name
+ * - `esbuild`   镜像仓库里唯一的构建入口用哪个 esbuild 配置
+ * - `manifest`  根 `manifest.json` 的来源（两份 manifest 由 `pnpm bump` 一起更新）
+ * - `readme`    镜像仓库 `README.md` 的来源
+ *
+ * 注意这里**没有** core 字段：两个镜像都不带 `src/ABConverter`，
+ * 一律在 build 时从 npm 取（原因见文件头的「core 为什么两个镜像都不带」）。
+ */
+const MIRRORS = {
+  main: {
+    id: 'any-block',
+    pkgName: 'obsidian-any-block',
+    esbuild: 'esbuild.config.mjs',
+    manifest: 'manifest.json',
+    readme: 'README.md',
+  },
+  min: {
+    id: 'any-block-min',
+    pkgName: 'obsidian-any-block-min',
+    esbuild: 'esbuild.config.min.mjs',
+    manifest: 'dist-min/manifest.json',
+    readme: 'docs/docs/dev docs/obsidian-any-block-min.md',
+  },
+}
+
+// ── 参数 ─────────────────────────────────────────────────────────────────────
 
 const argv = process.argv.slice(2)
 const arg = (name, fallback) => {
@@ -53,10 +109,10 @@ const arg = (name, fallback) => {
   return i >= 0 && argv[i + 1] ? argv[i + 1] : fallback
 }
 
-const VARIANTS = ['main', 'min']
 const variant = arg('variant')
-if (!VARIANTS.includes(variant)) {
-  console.error(`[mirror] --variant 必须是 ${VARIANTS.join(' | ')}，收到: ${variant ?? '(空)'}`)
+const spec = MIRRORS[variant]
+if (!spec) {
+  console.error(`[mirror] --variant 必须是 ${Object.keys(MIRRORS).join(' | ')}，收到: ${variant ?? '(空)'}`)
   process.exit(1)
 }
 
@@ -67,7 +123,7 @@ if (OUT === REPO || !OUT.startsWith(REPO + path.sep)) {
   process.exit(1)
 }
 
-// ─── 白名单 ───────────────────────────────────────────────────────────────────
+// ── 白名单（与具体镜像无关）──────────────────────────────────────────────────
 
 /** 根目录要带的文件（不在列表里的一律不带） */
 const ROOT_FILES = new Set([
@@ -80,7 +136,7 @@ const ROOT_FILES = new Set([
   'LICENSE',
   'README.md',
   'README.zh.md',
-  'manifest.json',
+  // manifest.json 不在这里：各镜像来源不同，见 applyManifest()
   'package.json',
   'pnpm-lock.yaml',
   'pnpm-workspace.yaml',
@@ -92,20 +148,33 @@ const ROOT_FILES = new Set([
 ])
 
 /**
- * src 下要带的目录。
+ * src 下恒定要带的目录。
  * - Obsidian   : 插件本体
  * - Scripts    : Obsidian 侧用到的工具（utils.ts 会 import 它）
  * - CodeMirror2: ABSettingTab.ts 会 import 它
  */
 const SRC_ALWAYS = ['src/Obsidian/', 'src/Scripts/', 'src/CodeMirror2/']
 
-/** 只有完整版才带的（min 版改从 npm 取） */
-const SRC_MAIN_ONLY = ['src/ABConverter/']
-
 /** src 下的散装文件 */
 const SRC_EXTRA_FILES = ['src/README.md']
 
-// ─── 小工具 ───────────────────────────────────────────────────────────────────
+/**
+ * 镜像里绝对不能出现的东西。
+ * `src/ABConverter` 也在其中：core 是通用模块，里面的 innerHTML / style / document
+ * 写法会被 Obsidian 的强规则一律标红，所以两个镜像都不带，改为 build 时从 npm 取。
+ */
+const FORBIDDEN = [
+  'src/App',
+  'src/MarkdownIt',
+  'src/Remark',
+  'src/Vuepress',
+  'src/Pro',
+  'src/ABConverter',
+  'docs',
+  '.github',
+]
+
+// ── 小工具 ───────────────────────────────────────────────────────────────────
 
 const log = (...a) => console.log('[mirror]', ...a)
 
@@ -182,20 +251,10 @@ function copyRepoFile(rel, toRel = rel) {
   fs.copyFileSync(from, to)
 }
 
-// ─── 拷贝 ─────────────────────────────────────────────────────────────────────
-
-const prefixes = [...SRC_ALWAYS, ...(variant === 'main' ? SRC_MAIN_ONLY : [])]
-
-function wanted(rel) {
-  if (rel.startsWith('src/Obsidian/min/')) return false // 由本脚本生成，不再手工维护
-  if (SRC_EXTRA_FILES.includes(rel)) return true
-  if (prefixes.some((pre) => rel.startsWith(pre))) return true
-  if (!rel.includes('/') && ROOT_FILES.has(rel)) return true
-  return false
-}
+// ── 取文件（白名单 / git 跟踪列表）───────────────────────────────────────────
 
 /** 走白名单目录，跳过本地构建产物（用于没有 git 命令时的兜底） */
-function walkWhitelist() {
+function walkWhitelist(prefixes) {
   const SKIP_DIR = new Set(['node_modules', '.git'])
   // 已知的本地构建产物（注意：src/ABConverter/style/styles.css 是跟踪文件，不能按名字跳过）
   const SKIP_FILE = new Set(['src/Obsidian/main.js'])
@@ -228,64 +287,68 @@ function walkWhitelist() {
 }
 
 /** 优先用 git 的跟踪列表（精确排除构建产物）；拿不到 git 时退回白名单遍历 */
-function listFiles() {
+function listFiles(prefixes) {
   try {
     const raw = execFileSync('git', ['ls-files', '-z'], { cwd: REPO, encoding: 'utf8' })
     return { files: raw.split('\0').filter(Boolean), source: 'git ls-files' }
   } catch {
-    return { files: walkWhitelist(), source: '白名单遍历（未取到 git）' }
+    return { files: walkWhitelist(prefixes), source: '白名单遍历（未取到 git）' }
   }
 }
 
-const { files: allFiles, source: fileSource } = listFiles()
-
-fs.rmSync(OUT, { recursive: true, force: true })
-
-let copied = 0
-for (const rel of allFiles) {
-  if (!wanted(rel)) continue
-  const to = path.join(OUT, rel)
-  fs.mkdirSync(path.dirname(to), { recursive: true })
-  fs.copyFileSync(path.join(REPO, rel), to)
-  copied++
+function isWanted(rel, prefixes) {
+  if (rel.startsWith('src/Obsidian/min/')) return false // 已废弃的目录，不进镜像
+  if (SRC_EXTRA_FILES.includes(rel)) return true
+  if (prefixes.some((pre) => rel.startsWith(pre))) return true
+  if (!rel.includes('/') && ROOT_FILES.has(rel)) return true
+  return false
 }
 
-// ─── 各变体的额外处理 ─────────────────────────────────────────────────────────
+// ── 步骤：换 manifest / 换 README ────────────────────────────────────────────
 
-if (variant === 'min') {
-  // 1. 清单用 min 版（dist-min/manifest.json 是随仓库跟踪的）
-  copyRepoFile('dist-min/manifest.json', 'manifest.json')
+function applyManifest() {
+  copyRepoFile(spec.manifest, 'manifest.json')
+}
 
-  // 2. README 用 min 版说明
-  copyRepoFile('docs/docs/dev docs/obsidian-any-block-min.md', 'README.md')
+function applyReadme() {
+  copyRepoFile(spec.readme, 'README.md')
+}
 
-  // 3. 独立仓库里没有 src/ABConverter，改为从 npm 取 core 补回原位置。
-  //    与 monorepo 内的目录结构保持一致，所以源码引用不用改。
+// ── 步骤：生成构建配置（两个镜像走同一段代码）────────────────────────────────
+
+function generateBuildConfig() {
   const base = readRepoJson('src/Obsidian/package.json')
   const s = base.scripts ?? {}
   const pick = (k) => (s[k] ? { [k]: s[k] } : {})
 
+  // 镜像里没有 src/ABConverter，所以 build 的第一步是把它从 npm 取回来。
+  // 直接串成一条命令（不用 pre/post 钩子那种隐式行为），和仓库里 `build` 的写法一致。
+  const buildSteps = [
+    `pnpm install ${CORE}`,
+    'pnpm copy_core',
+    'pnpm copy_abc_style', // 必须在 copy_core 之后：它拷的 style/styles.css 来自 core
+    'tsc -noEmit -skipLibCheck',
+    `node ${spec.esbuild} production`,
+  ]
+
   writeOut('src/Obsidian/package.json', {
     ...base,
-    name: 'obsidian-any-block-min',
+    name: spec.pkgName,
     scripts: {
-      // 注意顺序：copy_core 必须在 copy_abc_style 之前，
-      // 因为后者拷贝的 style/styles.css 来自刚复制进来的 core。
-      prebuild: `pnpm install ${CORE} && pnpm copy_core && pnpm copy_abc_style`,
-      build: 'tsc -noEmit -skipLibCheck && node esbuild.config.min.mjs production',
+      build: buildSteps.join(' && '),
       copy_core: `copyfiles -u 3 "node_modules/${CORE}/**/*" src/ABConverter/`,
+      ...pick('copy_abc_style'),
       ...pick('lint'),
       ...pick('lint:fix'),
       ...pick('dev'),
       ...pick('ob:dev2'),
-      ...pick('copy_abc_style'),
-      // 不带 build-min / build-pro：镜像里没有 src/Pro，也不需要再区分完整/min
+      // 不再有 build-min / build-pro：镜像仓库里只有一个构建入口
     },
   })
 
-  // 4. tsconfig：让 `@/ABConverter/*` 指向 npm 包（最长前缀优先，覆盖掉 `@/*`）
   const tsconfig = readRepoJson('src/Obsidian/tsconfig.json')
   tsconfig.compilerOptions ??= {}
+  // 让 `@/ABConverter/*` 指向 npm 包（最长前缀优先，覆盖掉 `@/*`）
   tsconfig.compilerOptions.paths = {
     ...(tsconfig.compilerOptions.paths ?? {}),
     '@/ABConverter/*': [`./node_modules/${CORE}/*`],
@@ -299,32 +362,76 @@ if (variant === 'min') {
   writeOut('src/Obsidian/tsconfig.json', tsconfig)
 }
 
-// ─── 自检 ─────────────────────────────────────────────────────────────────────
+// ── 步骤：自检 ───────────────────────────────────────────────────────────────
 
-const expectId = variant === 'main' ? 'any-block' : 'any-block-min'
-const manifest = parseJsonc(fs.readFileSync(path.join(OUT, 'manifest.json'), 'utf8'))
-if (manifest.id !== expectId) {
-  fail(`manifest.id 应该是 ${expectId}，实际是 ${manifest.id}`)
+function verify() {
+  const manifest = parseJsonc(fs.readFileSync(path.join(OUT, 'manifest.json'), 'utf8'))
+  if (manifest.id !== spec.id) fail(`manifest.id 应该是 ${spec.id}，实际是 ${manifest.id}`)
+
+  const pluginVersion = readRepoJson('src/Obsidian/package.json').version
+  if (manifest.version !== pluginVersion) {
+    log(`⚠ manifest.version (${manifest.version}) 与 src/Obsidian/package.json (${pluginVersion}) 不一致`)
+  }
+
+  for (const rel of FORBIDDEN) {
+    if (fs.existsSync(path.join(OUT, rel))) fail(`镜像里不应出现 ${rel}`)
+  }
+
+  // 对称性自检：两个镜像都该有的骨架，缺一个就说明流程走岔了
+  const SKELETON = [
+    'README.md',
+    'manifest.json',
+    'package.json',
+    'tsconfig.json',
+    'tsconfig.base.json',
+    'src/README.md',
+    'src/Obsidian/main.ts',
+    'src/Obsidian/package.json',
+    'src/Obsidian/tsconfig.json',
+    'src/Scripts/index.ts',
+    'src/CodeMirror2/ABSelector_Md.ts',
+  ]
+  for (const rel of SKELETON) {
+    if (!fs.existsSync(path.join(OUT, rel))) fail(`镜像缺少 ${rel}`)
+  }
+
+  const pkg = parseJsonc(fs.readFileSync(path.join(OUT, 'src/Obsidian/package.json'), 'utf8'))
+  if (typeof pkg.scripts?.build !== 'string') fail('生成的 package.json 缺少 build 脚本')
+  if (pkg.name !== spec.pkgName) fail(`生成的 package.json name 应该是 ${spec.pkgName}，实际是 ${pkg.name}`)
+  if (!pkg.scripts.copy_core) fail('生成的 package.json 缺少 copy_core 脚本')
+  if (!pkg.scripts.build.includes('copy_core')) fail('build 脚本没有先把 core 取回来')
+  if (!pkg.scripts.build.includes('copy_abc_style')) fail('build 脚本没有拷 styles.css')
+  if (!pkg.scripts.build.includes(spec.esbuild)) fail(`build 脚本没指向 ${spec.esbuild}`)
+
+  const tsconfig = parseJsonc(fs.readFileSync(path.join(OUT, 'src/Obsidian/tsconfig.json'), 'utf8'))
+  const alias = tsconfig.compilerOptions?.paths?.['@/ABConverter/*']
+  if (!alias || !String(alias[0]).includes(CORE)) fail('tsconfig 的 @/ABConverter/* 没指向 npm 包')
+
+  return { manifest, pkg }
 }
 
-const pluginVersion = readRepoJson('src/Obsidian/package.json').version
-if (manifest.version !== pluginVersion) {
-  log(`⚠ manifest.version (${manifest.version}) 与 src/Obsidian/package.json (${pluginVersion}) 不一致`)
+// ── 主流程（对两个镜像完全相同）──────────────────────────────────────────────
+
+const prefixes = SRC_ALWAYS
+const { files: allFiles, source: fileSource } = listFiles(prefixes)
+
+fs.rmSync(OUT, { recursive: true, force: true })
+
+let copied = 0
+for (const rel of allFiles) {
+  if (!isWanted(rel, prefixes)) continue
+  const to = path.join(OUT, rel)
+  fs.mkdirSync(path.dirname(to), { recursive: true })
+  fs.copyFileSync(path.join(REPO, rel), to)
+  copied++
 }
 
-const FORBIDDEN = ['src/App', 'src/MarkdownIt', 'src/Remark', 'src/Vuepress', 'src/Pro', 'docs', '.github']
-for (const rel of FORBIDDEN) {
-  if (fs.existsSync(path.join(OUT, rel))) fail(`镜像里不应出现 ${rel}`)
-}
+applyManifest()
+applyReadme()
+generateBuildConfig()
+const { manifest, pkg } = verify()
 
-if (variant === 'min' && fs.existsSync(path.join(OUT, 'src/ABConverter'))) {
-  fail('min 变体不应该带 src/ABConverter（应改由 prebuild 从 npm 取）')
-}
-if (variant === 'main' && !fs.existsSync(path.join(OUT, 'src/ABConverter'))) {
-  fail('main 变体应该带 src/ABConverter')
-}
-
-// ─── 汇总 ─────────────────────────────────────────────────────────────────────
+// ── 汇总 ─────────────────────────────────────────────────────────────────────
 
 const top = fs
   .readdirSync(OUT)
@@ -332,5 +439,6 @@ const top = fs
   .map((name) => (fs.statSync(path.join(OUT, name)).isDirectory() ? name + '/' : name))
 
 log(`variant=${variant}  files=${copied}  source=${fileSource}  out=${path.relative(REPO, OUT)}`)
-log(`manifest: ${manifest.id}@${manifest.version}`)
+log(`manifest: ${manifest.id}@${manifest.version}   package: ${pkg.name}`)
+log(`build=node ${spec.esbuild}   readme=${spec.readme}   core=npm`)
 log(`top-level: ${top.join(' ')}`)

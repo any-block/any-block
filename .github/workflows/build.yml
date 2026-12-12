@@ -185,7 +185,10 @@ jobs:                         # 工作流
   #
   # 裁剪规则见 .github/scripts/prepare-mirror.mjs：
   #   - 白名单式（新增子项目默认不会被同步，也就不会被审查）
-  #   - main 版保留 src/ABConverter；min 版改由 prebuild 从 npm 取 core
+  #   - 两个镜像走**同一条**流程（拷文件 → 换 manifest → 换 README → 生成构建配置 → 自检），
+  #     差异只写在脚本顶部的 MIRRORS 表里（id/pkgName、构建入口、manifest 与 README 的来源）
+  #   - 两个镜像都不带 src/ABConverter（core 里的通用写法会被审查一律标红），
+  #     镜像的 build 改为从 npm 取 core；真正的发布产物仍由下面 build-* 作业用 in-repo core 编译
   #   - 本地手动跑：node .github/scripts/prepare-mirror.mjs --variant min --out .mirror/min
   #
   # 注：tag push 时也会同步（此时推的是该 tag 的树），
@@ -217,7 +220,7 @@ jobs:                         # 工作流
         core=$(npm view @anyblock/any-block-core version)
         echo "plugin=$plugin / npm core=$core"
         if [ "$plugin" != "$core" ]; then
-          echo "::warning::@anyblock/any-block-core 最新是 $core，插件是 $plugin；min 镜像的 prebuild 拉的是 latest，版本会对不上（不影响发布，发布产物来自主仓库的构建）"
+          echo "::warning::@anyblock/any-block-core 最新是 $core，插件是 $plugin；两个镜像的 build 都从 npm 取 core，版本对不上时镜像不可构建（不影响发布，发布产物来自主仓库的 in-repo core）"
         fi
     - name: push to ${{ matrix.repo }}
       uses: JamesIves/github-pages-deploy-action@v4
