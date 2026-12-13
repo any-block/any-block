@@ -53,13 +53,16 @@
  *    （老写法是 `rm -rf` 点名删除，新增目录会自动漏进去。）
  * 2. **只拷 git 跟踪的文件**：天然排除 `node_modules`、`main.js`、`*.map`
  *    等本地构建产物，镜像内容 == 仓库内容。
- * 3. **不拷 `docs/`**：与本插件无关，且 `docs/docs/dev docs/` 里有
- *    「如何规避审查」的记录，不适合出现在被审查、被公开的镜像仓库里。
+ * 3. **`docs/` 只拷 `docs/assets/`**：README 和 README.zh.md 里的 30 张图都指向
+ *    `./docs/assets/`，不带上会全部 404；但 `docs/docs/`（文档站内容，含 dev docs 里
+ *    「如何规避审查」的记录）不放进被审查的仓库。
  * 4. **不拷 `.github/`**：镜像仓库不需要跑工作流（跑了反而会失败）。
- * 5. **两个镜像都生成构建配置**：以前 main 直接沿用仓库里的 `package.json`、
+ * 5. **镜像 README 前置一段说明**（两个镜像用同一段文字）：说清「本仓库是发布镜像、
+ *    core 不在这里、源码与构建在主仓库」，否则看仓库的人会以为源码不全。
+ * 6. **两个镜像都生成构建配置**：以前 main 直接沿用仓库里的 `package.json`、
  *    只有 min 手维护一份副本（那份的 version 就漂移过）。
  *    现在两边由同一段代码生成，结构保证一致。
- * 6. **两个镜像的 `build` 完全一致**：
+ * 7. **两个镜像的 `build` 完全一致**：
  *    `install core && copy_core && copy_abc_style && tsc && esbuild`。
  *    镜像里只有一个构建入口，不再是 build / build-min / build-pro 三选一。
  */
@@ -71,6 +74,27 @@ import { fileURLToPath } from 'node:url'
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const CORE = '@anyblock/any-block-core'
+
+/** 主仓库（镜像 README 里的「源码在这里」指向它） */
+const SOURCE_REPO = 'https://github.com/any-block/any-block'
+
+/**
+ * 所有镜像仓库 README 共用的开头说明。
+ * 两个镜像用**同一段文字**，内容不随变体变化，这样两边不会各自漂移；
+ * 中英双语是因为 main 镜像的首页是英文 README、min 镜像是中英混排的说明。
+ */
+const MIRROR_NOTICE = `> **This repo is a distribution mirror.** Source code and the build live in
+> [any-block/any-block](${SOURCE_REPO}); this repo is auto-synced by that repo's workflow.
+> Please open issues / PRs there, and star the main repo instead of this one.
+> \`src/ABConverter\` (the generic core module) is **not** in this repo — the automated review
+> flags its idioms, so the build pulls it from the npm package \`${CORE}\`.
+> The released bundle is built in the main repo.
+>
+> **本仓库是发布镜像。** 源码与构建都在主仓库 [any-block/any-block](${SOURCE_REPO})，
+> 本仓库内容由主仓库工作流自动同步；issue / PR / star 都请给主仓库。
+> 通用的核心模块 \`src/ABConverter\` 不在本仓库中（自动审查会把它的写法一律判为风险），
+> 构建时从 npm 包 \`${CORE}\` 取回；正式发布产物由主仓库编译。
+`
 
 // ── 镜像定义：差异**只**写在这张表里 ─────────────────────────────────────────
 
@@ -148,20 +172,23 @@ const ROOT_FILES = new Set([
 ])
 
 /**
- * src 下恒定要带的目录。
- * - Obsidian   : 插件本体
- * - Scripts    : Obsidian 侧用到的工具（utils.ts 会 import 它）
- * - CodeMirror2: ABSettingTab.ts 会 import 它
+ * 镜像里要带的目录（白名单）。
+ * - src/Obsidian   : 插件本体
+ * - src/Scripts    : Obsidian 侧用到的工具（utils.ts 会 import 它）
+ * - src/CodeMirror2: ABSettingTab.ts 会 import 它
+ * - docs/assets    : README / README.zh.md 里的 30 张图都指向这里，不带就全 404
+ *                    （`docs/` 的其余部分是文档站内容，不参与插件，不带）
  */
-const SRC_ALWAYS = ['src/Obsidian/', 'src/Scripts/', 'src/CodeMirror2/']
+const INCLUDE_DIRS = ['src/Obsidian/', 'src/Scripts/', 'src/CodeMirror2/', 'docs/assets/']
 
-/** src 下的散装文件 */
+/** 散装文件 */
 const SRC_EXTRA_FILES = ['src/README.md']
 
 /**
  * 镜像里绝对不能出现的东西。
  * `src/ABConverter` 也在其中：core 是通用模块，里面的 innerHTML / style / document
  * 写法会被 Obsidian 的强规则一律标红，所以两个镜像都不带，改为 build 时从 npm 取。
+ * `docs/docs` 是文档站内容（含「如何规避审查」的 dev docs），与本插件无关。
  */
 const FORBIDDEN = [
   'src/App',
@@ -170,7 +197,8 @@ const FORBIDDEN = [
   'src/Vuepress',
   'src/Pro',
   'src/ABConverter',
-  'docs',
+  'docs/docs',
+  'docs/demo',
   '.github',
 ]
 
@@ -311,7 +339,16 @@ function applyManifest() {
 }
 
 function applyReadme() {
-  copyRepoFile(spec.readme, 'README.md')
+  // 首页 README 换成该镜像指定的内容，并前置「发布镜像」说明 ——
+  // 既避免和主仓库那份一模一样，也顺带解释「为什么仓库里没有 core」。
+  const content = fs.readFileSync(path.join(REPO, spec.readme), 'utf8')
+  writeOut('README.md', `${MIRROR_NOTICE}\n${content}`)
+
+  // README.zh.md 是直接拷过来的，同样前置这段说明，否则它和主仓库那份完全相同
+  const zhPath = path.join(OUT, 'README.zh.md')
+  if (fs.existsSync(zhPath)) {
+    writeOut('README.zh.md', `${MIRROR_NOTICE}\n${fs.readFileSync(zhPath, 'utf8')}`)
+  }
 }
 
 // ── 步骤：生成构建配置（两个镜像走同一段代码）────────────────────────────────
@@ -390,6 +427,7 @@ function verify() {
     'src/Obsidian/tsconfig.json',
     'src/Scripts/index.ts',
     'src/CodeMirror2/ABSelector_Md.ts',
+    'docs/assets/icon.png', // README 的图都在 docs/assets/，缺了会 404
   ]
   for (const rel of SKELETON) {
     if (!fs.existsSync(path.join(OUT, rel))) fail(`镜像缺少 ${rel}`)
@@ -407,12 +445,22 @@ function verify() {
   const alias = tsconfig.compilerOptions?.paths?.['@/ABConverter/*']
   if (!alias || !String(alias[0]).includes(CORE)) fail('tsconfig 的 @/ABConverter/* 没指向 npm 包')
 
+  // README 里引用的图片必须都能在镜像里找到，否则仓库首页就是一片裂图
+  for (const rel of ['README.md', 'README.zh.md']) {
+    const p = path.join(OUT, rel)
+    if (!fs.existsSync(p)) continue
+    const refs = [...fs.readFileSync(p, 'utf8').matchAll(/\.\/docs\/assets\/[^\s)"'>\]]+/g)].map((m) => m[0])
+    const missing = refs.filter((ref) => !fs.existsSync(path.join(OUT, ref)))
+    if (missing.length) fail(`${rel} 引用的图片在镜像里缺失: ${missing.slice(0, 5).join(', ')}`)
+    if (refs.length) log(`${rel} 的 ${new Set(refs).size} 张图都在`)
+  }
+
   return { manifest, pkg }
 }
 
 // ── 主流程（对两个镜像完全相同）──────────────────────────────────────────────
 
-const prefixes = SRC_ALWAYS
+const prefixes = INCLUDE_DIRS
 const { files: allFiles, source: fileSource } = listFiles(prefixes)
 
 fs.rmSync(OUT, { recursive: true, force: true })

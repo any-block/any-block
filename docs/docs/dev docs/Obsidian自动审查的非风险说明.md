@@ -71,12 +71,17 @@ https://community.obsidian.md/account/plugins/any-block 中，
   而不是「先复制整棵树再 `rm -rf` 点名删除」。
   这样新增子项目**默认不会**进镜像，也就不会被误审（老写法会漏）。
 - **只拷 git 跟踪的文件**：`node_modules`、`main.js`、`*.map` 等本地产物天然被排除。
-- **不带 `docs/`**：与本插件无关，而且 dev docs 里有「怎么绕开审查」的记录，不适合放进被审查的仓库。
+- **`docs/` 只带 `docs/assets/`**：README / README.zh.md 里的 29 张图都指向
+  `./docs/assets/`，不带就整页裂图；`docs/docs/` 等文档站内容不带
+  （顺便也把 dev docs 里「怎么绕开审查」的记录挡在被审查的仓库之外）。
+- **镜像 README 开头加一段说明**：两个镜像用**同一段**中英双语文字，讲清
+  「本仓库是发布镜像 / core 不在这里 / 源码与构建在主仓库 / 别在这里提 issue」。
+  `README.zh.md` 也加同一段，避免和主仓库那份一字不差。
 - **不带 `.github/`**：镜像仓库不需要跑工作流（跑了反而会失败）。
 - **两个镜像走同一条流程**（这点很重要，否则两边会各自演化）：
 
   ```
-  拷文件（白名单） → 换 manifest.json → 换 README.md → 生成 src/Obsidian/{package.json,tsconfig.json} → 自检
+  拷文件（白名单） → 换 manifest.json → 换 README.md + 前置说明 → 生成 src/Obsidian/{package.json,tsconfig.json} → 自检
   ```
 
   两个镜像仓库表：
