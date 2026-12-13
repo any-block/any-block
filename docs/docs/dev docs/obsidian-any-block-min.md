@@ -4,7 +4,7 @@
 本文件同时是 obsidian-any-block-min 仓库的首页 README 源
 （见 .github/scripts/prepare-mirror.mjs 里 MIRRORS.min.readme）。
 
-镜像仓库会在开头自动加一段「本仓库是发布镜像 / core 不在仓库里 / 源码与构建在主仓库」的说明，
+镜像仓库会在开头自动加一段「发布仓库说明」（本仓库定位 + 与主仓库的两处差异），
 所以这里不要再写仓库定位、star 引导、issue 引导这类内容 —— 只写 min 版自身的东西。
 -->
 

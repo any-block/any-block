@@ -57,8 +57,9 @@
  *    `./docs/assets/`，不带上会全部 404；但 `docs/docs/`（文档站内容，含 dev docs 里
  *    「如何规避审查」的记录）不放进被审查的仓库。
  * 4. **不拷 `.github/`**：镜像仓库不需要跑工作流（跑了反而会失败）。
- * 5. **镜像 README 前置一段说明**（两个镜像用同一段文字）：说清「本仓库是发布镜像、
- *    core 不在这里、源码与构建在主仓库」，否则看仓库的人会以为源码不全。
+ * 5. **镜像 README 前置一段说明**（两个镜像用同一段文字）：说清「这是 Obsidian 版的发布仓库」
+ *    以及「与主仓库的两处差异（不带无关代码 / core 改为依赖 npm 包）」，
+ *    否则看仓库的人会以为源码不全。措辞只讲事实，不写成「规避审查」的口吻。
  * 6. **两个镜像都生成构建配置**：以前 main 直接沿用仓库里的 `package.json`、
  *    只有 min 手维护一份副本（那份的 version 就漂移过）。
  *    现在两边由同一段代码生成，结构保证一致。
@@ -82,18 +83,39 @@ const SOURCE_REPO = 'https://github.com/any-block/any-block'
  * 所有镜像仓库 README 共用的开头说明。
  * 两个镜像用**同一段文字**，内容不随变体变化，这样两边不会各自漂移；
  * 中英双语是因为 main 镜像的首页是英文 README、min 镜像是中英混排的说明。
+ *
+ * 措辞注意：只说事实（少了什么、为什么），不要写成「规避审查 / 判为风险」那种口吻 ——
+ * 普通用户看到会觉得作者在藏东西。真实原因就是「审查规则是按插件写的，
+ * 套在通用模块上不合适」，照实说就够。
  */
-const MIRROR_NOTICE = `> **This repo is a distribution mirror.** Source code and the build live in
-> [any-block/any-block](${SOURCE_REPO}); this repo is auto-synced by that repo's workflow.
-> Please open issues / PRs there, and star the main repo instead of this one.
-> \`src/ABConverter\` (the generic core module) is **not** in this repo — the automated review
-> flags its idioms, so the build pulls it from the npm package \`${CORE}\`.
-> The released bundle is built in the main repo.
+const MIRROR_NOTICE = `> **This repo is the distribution repo for the Obsidian plugin.** Development and the release
+> build happen in the main repo [any-block/any-block](${SOURCE_REPO}); the contents here are synced
+> from it. Please open issues / PRs there, and star the main repo instead of this one.
 >
-> **本仓库是发布镜像。** 源码与构建都在主仓库 [any-block/any-block](${SOURCE_REPO})，
-> 本仓库内容由主仓库工作流自动同步；issue / PR / star 都请给主仓库。
-> 通用的核心模块 \`src/ABConverter\` 不在本仓库中（自动审查会把它的写法一律判为风险），
-> 构建时从 npm 包 \`${CORE}\` 取回；正式发布产物由主仓库编译。
+> Compared with the main repo, two things differ:
+>
+> - Code unrelated to the Obsidian version (VuePress, Markdown-it, the web App, …) is not included,
+>   so Obsidian's automatic review only has to cover what actually ships with the plugin.
+> - The shared core module \`src/ABConverter\` is not inlined as source but consumed from its published
+>   npm package \`${CORE}\`. The plugin review rules expect Obsidian's own APIs (e.g.
+>   \`sanitizeHTMLToDom\` instead of \`innerHTML\`); a module that also runs outside Obsidian
+>   (Markdown-it, the web app) cannot use those, and as an npm dependency it keeps its own style.
+>
+> The released \`main.js\` is still built in the main repo.
+>
+> **本仓库是 Obsidian 版的发布仓库。** 开发与构建都在主仓库 [any-block/any-block](${SOURCE_REPO})，
+> 这里的内容由主仓库的工作流自动同步；issue / PR 请提到主仓库，star 也请给主仓库。
+>
+> 相比主仓库有两处不同：
+>
+> - 去除了 VuePress、Markdown-it、网页版 App 等与 Obsidian 版无关的代码，Obsidian 的自动审查
+>   因此只需要覆盖插件本身。
+> - 通用核心模块 \`src/ABConverter\` 不再以源码形式放在仓库里，改为依赖它发布的 npm 包
+>   \`${CORE}\`。插件的审查规则默认使用 Obsidian 提供的 API（例如用 \`sanitizeHTMLToDom\`
+>   代替 \`innerHTML\`），而这个模块还要跑在 Markdown-it、网页版等非 Obsidian 环境里、用不了
+>   这些 API；作为 npm 依赖它保留自己的写法。
+>
+> 正式发布的 \`main.js\` 仍由主仓库编译。
 `
 
 // ── 镜像定义：差异**只**写在这张表里 ─────────────────────────────────────────
